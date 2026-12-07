@@ -1,0 +1,19 @@
+# build do PyInstaller
+build/
+dist/
+*.exe
+*.zip
+
+# pedidos reais (têm nomes de solicitantes e dados das unidades)
+*.pdf
+*.xlsx
+
+# cópias locais e prévias geradas
+versoes_anteriores/
+previa_*.png
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+graphify-out/
