@@ -611,15 +611,64 @@ class App:
                 unidade, data, refeicao, itens, envio = ler_pedido(caminho)
                 self.novo_pedido(arquivo, unidade, refeicao, data, itens, envio)
             elif caminho.lower().endswith(".xlsx"):
-                # cada aba/refeição com itens vira um pedido separado
+                # cada aba/refeição escolhida vira um pedido separado
                 blocos = [(aba, nome, b) for aba, bs in ler_excel(caminho).items() for nome, b in bs.items()]
                 com_itens = [x for x in blocos if x[2]["itens"]] or blocos[:1]
+                if len(com_itens) > 1:   # ex.: planilha com todos os dias do mês
+                    com_itens = self.escolher_blocos(arquivo, com_itens)
                 for aba, nome, b in com_itens:
                     self.novo_pedido(f"{arquivo} ({aba})", b["unidade"], nome, b["data"], b["itens"])
             else:
                 messagebox.showwarning("Atenção", f"{arquivo}\nEscolha um arquivo PDF ou Excel (.xlsx).")
         except Exception as erro:
             messagebox.showerror("Erro", f"Não consegui ler o arquivo {arquivo}:\n{erro}")
+
+    def escolher_blocos(self, arquivo, blocos):
+        """Janela para marcar quais abas/refeições do Excel abrir. Já vem marcado o que é de hoje."""
+        hoje = date.today().strftime("%d/%m/%Y")
+        escolhidos = []
+        dialogo = tk.Toplevel(self.janela)
+        dialogo.title("Escolha as refeições")
+        dialogo.configure(bg=COR_FUNDO)
+        dialogo.transient(self.janela)
+        dialogo.grab_set()
+        quadro = ttk.Frame(dialogo, padding=16)
+        quadro.pack(fill="both", expand=True)
+        ttk.Label(quadro, text=arquivo, style="Secao.TLabel").pack(anchor="w")
+        ttk.Label(quadro, text="Marque as refeições que quer abrir. Clique de novo para desmarcar.",
+                  style="Apagado.TLabel").pack(anchor="w", pady=(2, 8))
+        moldura = tk.Frame(quadro, bg=COR_LINHA, padx=1, pady=1)
+        moldura.pack(fill="both", expand=True)
+        lista = tk.Listbox(moldura, selectmode="multiple", height=min(16, len(blocos)), width=58,
+                           font=(FONTE_UI, 11), activestyle="none", bd=0, highlightthickness=0,
+                           selectbackground=COR_SELECAO, selectforeground=COR_TINTA, exportselection=False)
+        rolagem = ttk.Scrollbar(moldura, orient="vertical", command=lista.yview)
+        lista.configure(yscrollcommand=rolagem.set)
+        rolagem.pack(side="right", fill="y")
+        lista.pack(side="left", fill="both", expand=True)
+        for i, (aba, nome, b) in enumerate(blocos):
+            total = sum(q for _, q in b["itens"])
+            data_bloco = b["data"] or "sem data"
+            lista.insert("end", f"  Aba {aba}   |   {nome}   |   {data_bloco}   |   {total} etiquetas")
+            if b["data"] == hoje:
+                lista.selection_set(i)
+        marcados = lista.curselection()
+        if marcados:
+            lista.see(marcados[0])
+
+        def confirmar():
+            escolhidos.extend(blocos[i] for i in lista.curselection())
+            dialogo.destroy()
+
+        botoes = ttk.Frame(quadro)
+        botoes.pack(fill="x", pady=(12, 0))
+        ttk.Button(botoes, text="Abrir marcadas", style="Principal.TButton", command=confirmar).pack(side="right")
+        ttk.Button(botoes, text="Cancelar", command=dialogo.destroy).pack(side="right", padx=(0, 8))
+        ttk.Button(botoes, text="Limpar", command=lambda: lista.selection_clear(0, "end")).pack(side="left")
+        dialogo.bind("<Return>", lambda e: confirmar())
+        dialogo.bind("<Escape>", lambda e: dialogo.destroy())
+        self.janela.wait_window(dialogo)
+        return escolhidos
 
     def atualizar_resumo(self):
         if not self.pedidos:

@@ -12,6 +12,7 @@ Todo dia chegam pedidos de várias unidades, cada um com dezenas de marmitas (pa
 
 - **Lê o pedido sozinho.** Abre o PDF da planilha de solicitação (ou o Excel de requisição) e extrai unidade, data, refeição e cada item com a quantidade.
 - **Vários pedidos de uma vez.** Dá pra abrir vários arquivos juntos. Cada pedido fica separado, sem somar itens de unidades diferentes.
+- **Planilha do mês inteiro.** Quando o Excel tem várias abas (uma por dia), o app pergunta quais refeições abrir e já deixa marcadas as de hoje.
 - **Etiqueta de envio.** Lê o quadro "Itens para envio" e monta uma etiqueta-resumo com salada, branda, fruta, doce, talher e colher.
 - **Prévia ao vivo.** Mostra a etiqueta exatamente como vai sair, e ela se atualiza enquanto você edita.
 - **Ordem de impressão.** Dá pra reordenar, adicionar, excluir ou mudar a quantidade dos itens, e salvar a ordem como padrão para os próximos pedidos.
