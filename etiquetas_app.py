@@ -5,6 +5,7 @@ import csv
 import json
 import shutil
 import unicodedata
+from collections import Counter
 from datetime import date, datetime, timedelta
 import pdfplumber
 import win32ui
@@ -12,7 +13,9 @@ import win32con
 import win32gui
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
 from PIL import Image, ImageDraw, ImageFont, ImageWin, ImageTk
 
 NOME_IMPRESSORA = "ELGIN L42PRO FULL"
@@ -305,17 +308,198 @@ def registrar(pasta, p, acao):
         pass   # registro aberto no Excel: não trava o programa por isso
 
 
-def ja_impressos(pasta):
-    """Chaves (unidade, refeição, data) que o registro diz que já foram impressas."""
-    chaves = set()
+# ---------- histórico: tudo o que foi impresso, por mês (prova em caso de erro) ----------
+
+PASTA_HISTORICO_PADRAO = r"C:\Pedidos\Histórico"
+CONTAM_NO_TOTAL = ("normal", "correção")   # reimpressão é reposição: aparece, mas não soma
+
+
+def pasta_historico():
+    return ler_json(ARQUIVO_CONFIG, {}).get("pasta_historico") or PASTA_HISTORICO_PADRAO
+
+
+def ler_historico(pasta, meses):
+    """Registros dos meses pedidos ("AAAA-MM"), do mais antigo para o mais novo."""
+    registros = []
+    for mes in sorted(meses):
+        try:
+            with open(os.path.join(pasta, f"historico_{mes}.jsonl"), encoding="utf-8") as f:
+                registros.extend(json.loads(linha) for linha in f if linha.strip())
+        except (OSError, ValueError):
+            pass
+    return registros
+
+
+def salvar_no_historico(p, itens_impressos, copias_envio, tipo, origem):
+    """Guarda o que saiu na impressora. Devolve uma mensagem se o Excel não pôde ser atualizado."""
+    pasta = pasta_historico()
+    os.makedirs(pasta, exist_ok=True)
+    agora = datetime.now()
+    previstos, impressos = Counter(), Counter()
+    for nome, qtd in p.get("itens_previstos", []):
+        previstos[nome] += qtd
+    for nome, qtd in itens_impressos:
+        impressos[nome] += qtd
+    nomes = list(dict.fromkeys([n for n, _ in itens_impressos] + [n for n, _ in p.get("itens_previstos", [])]))
+    escolhas = ler_json(ARQUIVO_SETORES, {})
+    registro = {
+        "quando": agora.isoformat(timespec="seconds"), "tipo": tipo, "origem": origem,
+        "arquivo": p["arquivo"], "unidade": p["unidade"], "refeicao": p["refeicao"], "data": p["data"],
+        "itens": [[n, setor_do_item(n, escolhas), previstos[n], impressos[n]] for n in nomes],
+        "envio": dict(p["envio"]), "copias_envio": copias_envio,
+    }
+    with open(os.path.join(pasta, f"historico_{agora:%Y-%m}.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(registro, ensure_ascii=False) + "\n")
+    return gerar_excel_mes(pasta, agora.strftime("%Y-%m"))
+
+
+def impresso_antes(unidade, refeicao, data):
+    """O que já foi impresso para esse pedido (deste mês e do anterior): (achou, itens, envio)."""
+    hoje = date.today()
+    meses = {hoje.strftime("%Y-%m"), (hoje.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")}
+    itens, envio, achou = Counter(), Counter(), False
+    for r in ler_historico(pasta_historico(), meses):
+        if (r["unidade"], r["refeicao"], r["data"]) != (unidade, refeicao, data) or r["tipo"] not in CONTAM_NO_TOTAL:
+            continue
+        achou = True
+        for nome, _setor, _previsto, impresso in r["itens"]:
+            itens[nome] += impresso
+        if r["copias_envio"]:
+            for campo, valor in r["envio"].items():
+                envio[campo] += int(valor) if str(valor).isdigit() else 0
+    return achou, itens, envio
+
+
+def alteracoes_a_mao(registro):
+    """Diferenças entre o que o programa leu e o que foi impresso, em texto curto."""
+    partes = []
+    for nome, _setor, previsto, impresso in registro["itens"]:
+        if previsto == impresso:
+            continue
+        if not previsto:
+            partes.append(f"+{nome} {impresso}")
+        elif not impresso:
+            partes.append(f"sem {nome} (pedido {previsto})")
+        else:
+            partes.append(f"{nome} {previsto}→{impresso}")
+    return "; ".join(partes)
+
+
+def gerar_excel_mes(pasta, mes):
+    """Refaz o 'Histórico AAAA-MM.xlsx' a partir do registro do mês. Devolve mensagem se não deu para salvar."""
+    registros = [r for r in ler_historico(pasta, {mes}) if r["tipo"] != "teste"]
+    livro = Workbook()
+    negrito = Font(bold=True)
+    fundo_cab = PatternFill("solid", fgColor="E9EDF1")
+    fundo_total = PatternFill("solid", fgColor="FBE1E6")
+    apagado = Font(italic=True, color="5B6573")
+
+    def cabecalho(aba, colunas, larguras):
+        aba.append(colunas)
+        for celula in aba[1]:
+            celula.font, celula.fill = negrito, fundo_cab
+        for i, largura in enumerate(larguras, 1):
+            aba.column_dimensions[get_column_letter(i)].width = largura
+        aba.freeze_panes = "A2"
+
+    def setores(r):
+        conta = Counter()
+        for _nome, setor, _prev, impresso in r["itens"]:
+            conta[setor] += impresso
+        return conta
+
+    def envio(r, campo):
+        valor = r["envio"].get(campo, "0")
+        return int(valor) if r["copias_envio"] and str(valor).isdigit() else 0
+
+    # --- resumo do dia: uma linha por impressão, total no fim de cada dia ---
+    resumo = livro.active
+    resumo.title = "Resumo do dia"
+    cabecalho(resumo, ["Dia", "Hora", "Unidade", "Refeição", "Data do pedido", "Tipo", "Origem",
+                       "Geral", "Dieta", "Copa", "Etiquetas", *[c.capitalize() for c in CAMPOS_ENVIO],
+                       "Alterado à mão", "Arquivo"],
+              [11, 7, 24, 11, 13, 12, 12, 7, 7, 7, 10, 7, 7, 7, 7, 7, 7, 40, 50])
+    numeros = list(range(8, 18))   # colunas Geral .. Colher
+    dia_atual, soma_dia = None, [0] * len(numeros)
+
+    def fechar_dia():
+        if dia_atual is None:
+            return
+        resumo.append([dia_atual, "", "TOTAL DO DIA", "", "", "", "", *soma_dia])
+        for celula in resumo[resumo.max_row]:
+            celula.font, celula.fill = negrito, fundo_total
+        resumo.append([])
+
+    for r in registros:
+        quando = datetime.fromisoformat(r["quando"])
+        dia = quando.strftime("%d/%m/%Y")
+        if dia != dia_atual:
+            fechar_dia()
+            dia_atual, soma_dia = dia, [0] * len(numeros)
+        conta = setores(r)
+        valores = [conta["GERAL"], conta["DIETA"], conta["COPA"], sum(conta.values()),
+                   *[envio(r, c) for c in CAMPOS_ENVIO]]
+        resumo.append([dia, quando.strftime("%H:%M"), r["unidade"], r["refeicao"], r["data"], r["tipo"], r["origem"],
+                       *valores, alteracoes_a_mao(r), r["arquivo"]])
+        if r["tipo"] in CONTAM_NO_TOTAL:
+            soma_dia = [a + b for a, b in zip(soma_dia, valores)]
+        else:
+            for celula in resumo[resumo.max_row]:
+                celula.font = apagado
+    fechar_dia()
+
+    # --- detalhe: etiqueta por etiqueta ---
+    detalhe = livro.create_sheet("Detalhe")
+    cabecalho(detalhe, ["Dia", "Hora", "Unidade", "Refeição", "Data do pedido", "Tipo", "Setor", "Item",
+                        "Pedido", "Impresso", "Observação"], [11, 7, 24, 11, 13, 12, 8, 60, 8, 9, 22])
+    for r in registros:
+        quando = datetime.fromisoformat(r["quando"])
+        for nome, setor, previsto, impresso in r["itens"]:
+            obs = "" if previsto == impresso else ("incluído à mão" if not previsto else
+                                                   "retirado à mão" if not impresso else "alterado à mão")
+            detalhe.append([quando.strftime("%d/%m/%Y"), quando.strftime("%H:%M"), r["unidade"], r["refeicao"],
+                            r["data"], r["tipo"], setor.capitalize(), nome, previsto, impresso, obs])
+        if r["copias_envio"]:
+            campos = ", ".join(f"{c.capitalize()} {envio(r, c)}" for c in CAMPOS_ENVIO)
+            detalhe.append([quando.strftime("%d/%m/%Y"), quando.strftime("%H:%M"), r["unidade"], r["refeicao"],
+                            r["data"], r["tipo"], "Envio", f"ETIQUETA DE ENVIO: {campos}", "", r["copias_envio"], ""])
+
+    # --- resumo do mês: total por unidade ---
+    mes_aba = livro.create_sheet("Resumo do mês")
+    cabecalho(mes_aba, ["Unidade", "Pedidos", "Correções", "Reimpressões", "Geral", "Dieta", "Copa", "Etiquetas",
+                        *[c.capitalize() for c in CAMPOS_ENVIO]], [24, 9, 11, 13, 8, 8, 8, 10, 8, 8, 8, 8, 8, 8])
+    por_unidade = {}
+    for r in registros:
+        linha = por_unidade.setdefault(r["unidade"], Counter())
+        if r["tipo"] == "reimpressão":
+            linha["reimpressões"] += 1
+            continue
+        linha["pedidos" if r["tipo"] == "normal" else "correções"] += 1
+        conta = setores(r)
+        for s in SETORES:
+            linha[s] += conta[s]
+        for c in CAMPOS_ENVIO:
+            linha[c] += envio(r, c)
+    total = Counter()
+    for unidade in sorted(por_unidade):
+        linha = por_unidade[unidade]
+        total.update(linha)
+        mes_aba.append([unidade, linha["pedidos"], linha["correções"], linha["reimpressões"],
+                        linha["GERAL"], linha["DIETA"], linha["COPA"], sum(linha[s] for s in SETORES),
+                        *[linha[c] for c in CAMPOS_ENVIO]])
+    if por_unidade:
+        mes_aba.append(["TOTAL DO MÊS", total["pedidos"], total["correções"], total["reimpressões"],
+                        total["GERAL"], total["DIETA"], total["COPA"], sum(total[s] for s in SETORES),
+                        *[total[c] for c in CAMPOS_ENVIO]])
+        for celula in mes_aba[mes_aba.max_row]:
+            celula.font, celula.fill = negrito, fundo_total
+
     try:
-        with open(os.path.join(pasta, "registro.csv"), encoding="utf-8-sig") as f:
-            for linha in csv.DictReader(f, delimiter=";"):
-                if linha.get("acao", "").startswith("impresso"):
-                    chaves.add((linha["unidade"], linha["refeicao"], linha["data"]))
-    except OSError:
-        pass
-    return chaves
+        livro.save(os.path.join(pasta, f"Histórico {mes}.xlsx"))
+    except PermissionError:
+        return (f"O Excel 'Histórico {mes}.xlsx' está aberto, então não deu para atualizar agora.\n"
+                "A impressão ficou guardada e entra na planilha na próxima vez (feche o Excel).")
+    return None
 
 
 def mover_arquivo(caminho, pasta_destino):
@@ -603,6 +787,7 @@ class App:
     """Aba Manual: abrir pedidos, conferir, ordenar e imprimir."""
     texto_todos = "Imprimir todos"
     mostrar_previa_item = True
+    nome_aba = "Manual"
 
     def __init__(self, janela, pai):
         self.janela = janela
@@ -712,6 +897,49 @@ class App:
         self.resumo_geral.pack(side="left", padx=(16, 0), pady=(4, 0))
         ttk.Button(topo, text="Abrir pedidos (PDF ou Excel)", style="Abrir.TButton",
                    command=self.escolher_arquivo).pack(side="right")
+        self.botao_historico(topo)
+
+    def botao_historico(self, topo):
+        botao = ttk.Menubutton(topo, text="Histórico ▾")
+        menu = tk.Menu(botao, tearoff=False, font=(FONTE_UI, 10))
+        menu.add_command(label="Abrir Excel deste mês", command=self.abrir_excel_mes)
+        menu.add_command(label="Abrir pasta do histórico", command=self.abrir_pasta_historico)
+        menu.add_separator()
+        menu.add_command(label="Trocar pasta do histórico…", command=self.trocar_pasta_historico)
+        botao["menu"] = menu
+        botao.pack(side="right", padx=(0, 8))
+
+    def abrir_excel_mes(self):
+        pasta, mes = pasta_historico(), date.today().strftime("%Y-%m")
+        if not ler_historico(pasta, {mes}):
+            messagebox.showinfo("Histórico", f"Nenhuma impressão guardada neste mês ainda.\nPasta: {pasta}")
+            return
+        aviso = gerar_excel_mes(pasta, mes)
+        caminho = os.path.join(pasta, f"Histórico {mes}.xlsx")
+        if aviso and not os.path.exists(caminho):
+            messagebox.showwarning("Histórico", aviso)
+            return
+        os.startfile(caminho)
+
+    def abrir_pasta_historico(self):
+        pasta = pasta_historico()
+        try:
+            os.makedirs(pasta, exist_ok=True)
+            os.startfile(pasta)
+        except OSError as erro:
+            messagebox.showerror("Histórico", f"Não consegui abrir {pasta}:\n{erro}")
+
+    def trocar_pasta_historico(self):
+        atual = pasta_historico()
+        nova = filedialog.askdirectory(title="Pasta onde o histórico de impressões será guardado",
+                                       initialdir=atual if os.path.isdir(atual) else None)
+        if not nova:
+            return
+        config = ler_json(ARQUIVO_CONFIG, {})
+        config["pasta_historico"] = os.path.normpath(nova)
+        gravar_json(ARQUIVO_CONFIG, config)
+        messagebox.showinfo("Histórico", f"O histórico agora fica em:\n{config['pasta_historico']}\n\n"
+                                         "O que já estava na pasta antiga continua lá.")
 
     def montar_pedidos(self, corpo):
         cab_pedidos = ttk.Frame(corpo)
@@ -827,6 +1055,7 @@ class App:
             "envio": campos_envio(envio or {}, data),
             "qtd_envio": "1" if envio else "0",
         }
+        p["itens_previstos"] = list(p["itens"])   # o que o programa leu, para comparar com o que for impresso
         self.pedidos.append(p)
         return p
 
@@ -1091,16 +1320,32 @@ class App:
         self.guardar_atual()
         if not messagebox.askyesno("Confirmar", "Imprimir?\n\n" + "\n".join(self.resumo(p) for p in pedidos)):
             return []
-        feitos = []
+        feitos, aviso_historico = [], None
         for p in pedidos:
             try:
                 self.imprimir_pedido(p, self.logo)
             except Exception as erro:
                 messagebox.showerror("Erro", f"Falha ao imprimir {p['nome']}:\n{erro}")
-                return feitos
+                break
             feitos.append(p)
-        messagebox.showinfo("Pronto", f"{len(pedidos)} pedido(s) enviado(s) para a impressora.")
+            aviso_historico = self.guardar_historico(p) or aviso_historico
+        if aviso_historico:
+            messagebox.showwarning("Histórico", aviso_historico)
+        if len(feitos) == len(pedidos):
+            messagebox.showinfo("Pronto", f"{len(pedidos)} pedido(s) enviado(s) para a impressora.")
         return feitos
+
+    def guardar_historico(self, p):
+        """Anota no histórico o que acabou de sair. Modo teste não entra."""
+        if self.teste.get():
+            return None
+        itens, qtd_envio = self.contar(p)
+        tipo = "reimpressão" if p.get("vezes") else p.get("tipo", "normal")
+        p["vezes"] = p.get("vezes", 0) + 1
+        try:
+            return salvar_no_historico(p, itens, qtd_envio, tipo, self.nome_aba)
+        except Exception as erro:
+            return f"A impressão saiu, mas não consegui guardar no histórico:\n{erro}"
 
     def imprimir_atual(self):
         if self.atual:
@@ -1120,6 +1365,7 @@ class Conferencia(App):
     Nada é impresso sem o clique de quem confere."""
     texto_todos = "Imprimir todos os ✅"
     mostrar_previa_item = False   # tela de bater o olho: lista grande, só a prévia da salada
+    nome_aba = "Conferência"
 
     def __init__(self, janela, pai, abas):
         self.abas = abas
@@ -1151,6 +1397,7 @@ class Conferencia(App):
                                         command=self.alternar_monitor)
         self.botao_monitor.pack(side="right")
         ttk.Button(topo, text="Trocar pasta", command=self.trocar_pasta).pack(side="right", padx=(0, 8))
+        self.botao_historico(topo)
         self.rotulo_pasta = ttk.Label(topo, text="", style="Resumo.TLabel")
         self.rotulo_pasta.pack(side="right", padx=(0, 10))
         self.atualizar_rotulo_pasta()
@@ -1327,12 +1574,39 @@ class Conferencia(App):
         p["caminho"] = caminho
         p["avisos"] = avisos_do_pedido(p, caminho)
         chave = chave_pedido(p)
-        if chave in ja_impressos(self.pasta):
-            p["avisos"].append("já foi impresso um pedido igual (mesma unidade, refeição e data)")
+        achou, antes, envio_antes = impresso_antes(*chave)
+        if achou:
+            self.so_a_diferenca(p, antes, envio_antes)
         elif any(chave_pedido(o) == chave for o in self.pedidos if o is not p and not o.get("erro")):
             p["avisos"].append("pedido repetido na lista")
         registrar(self.pasta, p, "recebido")
         return p
+
+    def so_a_diferenca(self, p, antes, envio_antes):
+        """Pedido que já foi impresso (corrigido pelo cliente): deixa só o que falta imprimir."""
+        novo = Counter()
+        for nome, qtd in p["itens"]:
+            novo[nome] += qtd
+        mais = [(n, novo[n] - antes[n]) for n in dict.fromkeys(n for n, _ in p["itens"]) if novo[n] > antes[n]]
+        menos = [(n, antes[n] - novo[n]) for n in antes if antes[n] > novo[n]]
+        diff_envio = {}
+        for campo in CAMPOS_ENVIO:
+            valor = p["envio"].get(campo, "0")
+            diff_envio[campo] = (int(valor) if str(valor).isdigit() else 0) - envio_antes[campo]
+        p["itens_pdf"] = p["itens"]
+        p["itens"] = mais
+        p["itens_previstos"] = list(mais)
+        p["envio"] = {c: str(max(d, 0)) for c, d in diff_envio.items()}
+        p["qtd_envio"] = "1" if any(d > 0 for d in diff_envio.values()) else "0"
+        p["tipo"] = "correção"
+        a_mais = [f"+{q} {n}" for n, q in mais] + [f"+{d} {c}" for c, d in diff_envio.items() if d > 0]
+        a_menos = [f"−{q} {n}" for n, q in menos] + [f"−{-d} {c}" for c, d in diff_envio.items() if d < 0]
+        if a_mais:
+            p["avisos"].append("pedido corrigido, imprime só a diferença: " + ", ".join(a_mais))
+        if a_menos:
+            p["avisos"].append("diminuiu (separar do que já foi): " + ", ".join(a_menos))
+        if not a_mais and not a_menos:
+            p["avisos"].append("igual ao que já foi impresso: nada novo para imprimir")
 
     def recusar(self, caminho, motivo):
         p = self.novo_pedido(os.path.basename(caminho), "", "", "", [])
@@ -1408,6 +1682,9 @@ class Conferencia(App):
             return
         if p.get("erro"):
             messagebox.showinfo("Imprimir", "Este arquivo não foi lido. Abra o PDF e faça pela aba Manual.")
+            return
+        if not p["itens"] and not (p["qtd_envio"].isdigit() and int(p["qtd_envio"])):
+            messagebox.showinfo("Imprimir", "Não há etiquetas para imprimir neste pedido.")
             return
         if p.get("impresso") and not messagebox.askyesno(
                 "Reimprimir", f"Este pedido já foi impresso às {p['impresso']}. Imprimir de novo?"):
