@@ -79,7 +79,13 @@ def ler_pedido(caminho_pdf):
     variados = []
     col_var_obs = col_var_qtd = None
     fim_refeicoes = False
+    lendo_espec = False
     cabecalho = None
+
+    def ler_especifica(celulas):
+        nome, qtd = celulas[col_espec], celulas[col_qtd_espec]
+        if nome and qtd.isdigit() and int(qtd) > 0:
+            especificas.append((nome.upper(), int(qtd)))
 
     for linha in linhas:
         celulas = [limpar(c) for c in linha]
@@ -103,6 +109,12 @@ def ler_pedido(caminho_pdf):
             continue
 
         if fim_refeicoes:
+            # específicas que passam da linha TOTAL: continua lendo até o quadro "ITENS PARA ENVIO"
+            if lendo_espec and any("ITENS PARA ENVIO" in c.upper() for c in celulas):
+                lendo_espec = False
+            if lendo_espec:
+                ler_especifica(celulas)
+                continue
             # quadro "ITENS PARA ENVIO": nome e quantidade são as 2 primeiras células preenchidas
             preenchidas = [c for c in celulas if c]
             if len(preenchidas) >= 2 and preenchidas[0].upper() in ITENS_ENVIO and preenchidas[1].isdigit():
@@ -125,12 +137,14 @@ def ler_pedido(caminho_pdf):
             continue
         if celulas[col_padrao] == "TOTAL":
             fim_refeicoes = True
+            lendo_espec = True
+            ler_especifica(celulas)   # a própria linha TOTAL pode ter uma específica ao lado
             continue
 
-        for col_nome, col_qtd, lista in ((col_padrao, col_qtd_padrao, padroes), (col_espec, col_qtd_espec, especificas)):
-            nome, qtd = celulas[col_nome], celulas[col_qtd]
-            if nome and qtd.isdigit() and int(qtd) > 0:
-                lista.append((nome.upper(), int(qtd)))
+        nome, qtd = celulas[col_padrao], celulas[col_qtd_padrao]
+        if nome and qtd.isdigit() and int(qtd) > 0:
+            padroes.append((nome.upper(), int(qtd)))
+        ler_especifica(celulas)
 
     # sobremesa pastosa: 1 etiqueta só, com a quantidade no nome
     if envio.get("SOBREMESA PASTOSA"):
