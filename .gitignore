@@ -17,3 +17,9 @@ __pycache__/
 .venv/
 venv/
 graphify-out/
+
+# estado local da aba Conferência
+config.json
+setores.json
+itens_vistos.json
+exemplos/

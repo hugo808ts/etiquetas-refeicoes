@@ -1,11 +1,15 @@
 import os
 import re
 import sys
+import csv
 import json
-from datetime import date, datetime
+import shutil
+import unicodedata
+from datetime import date, datetime, timedelta
 import pdfplumber
 import win32ui
 import win32con
+import win32gui
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from openpyxl import load_workbook
@@ -47,9 +51,13 @@ def salvar_ordem(nomes):
 
 
 def ordenar(itens):
+    """Geral, dieta e copa, nessa ordem. Dentro de cada setor vale a ordem padrão salva;
+    o que não está nela fica na ordem do pedido (padrão e depois específicas)."""
     ordem = carregar_ordem()
     posicao = {nome: i for i, nome in enumerate(ordem)}
-    return sorted(itens, key=lambda it: posicao.get(it[0], len(ordem)))
+    escolhas = ler_json(ARQUIVO_SETORES, {})
+    return sorted(itens, key=lambda it: (SETORES.index(setor_do_item(it[0], escolhas)),
+                                         posicao.get(it[0], len(ordem))))
 
 
 # Itens da planilha que não geram etiqueta
@@ -79,7 +87,13 @@ def ler_pedido(caminho_pdf):
     variados = []
     col_var_obs = col_var_qtd = None
     fim_refeicoes = False
+    lendo_espec = False
     cabecalho = None
+
+    def ler_especifica(celulas):
+        nome, qtd = celulas[col_espec], celulas[col_qtd_espec]
+        if nome and qtd.isdigit() and int(qtd) > 0:
+            especificas.append((nome.upper(), int(qtd)))
 
     for linha in linhas:
         celulas = [limpar(c) for c in linha]
@@ -103,6 +117,12 @@ def ler_pedido(caminho_pdf):
             continue
 
         if fim_refeicoes:
+            # específicas que passam da linha TOTAL: continua lendo até o quadro "ITENS PARA ENVIO"
+            if lendo_espec and any("ITENS PARA ENVIO" in c.upper() for c in celulas):
+                lendo_espec = False
+            if lendo_espec:
+                ler_especifica(celulas)
+                continue
             # quadro "ITENS PARA ENVIO": nome e quantidade são as 2 primeiras células preenchidas
             preenchidas = [c for c in celulas if c]
             if len(preenchidas) >= 2 and preenchidas[0].upper() in ITENS_ENVIO and preenchidas[1].isdigit():
@@ -125,12 +145,14 @@ def ler_pedido(caminho_pdf):
             continue
         if celulas[col_padrao] == "TOTAL":
             fim_refeicoes = True
+            lendo_espec = True
+            ler_especifica(celulas)   # a própria linha TOTAL pode ter uma específica ao lado
             continue
 
-        for col_nome, col_qtd, lista in ((col_padrao, col_qtd_padrao, padroes), (col_espec, col_qtd_espec, especificas)):
-            nome, qtd = celulas[col_nome], celulas[col_qtd]
-            if nome and qtd.isdigit() and int(qtd) > 0:
-                lista.append((nome.upper(), int(qtd)))
+        nome, qtd = celulas[col_padrao], celulas[col_qtd_padrao]
+        if nome and qtd.isdigit() and int(qtd) > 0:
+            padroes.append((nome.upper(), int(qtd)))
+        ler_especifica(celulas)
 
     # sobremesa pastosa: 1 etiqueta só, com a quantidade no nome
     if envio.get("SOBREMESA PASTOSA"):
@@ -165,6 +187,151 @@ def campos_envio(envio, data):
         "TALHER": str(envio.get("KIT TALHER", 0)),
         "COLHER": str(envio.get("COLHER", 0)),
     }
+
+
+# ---------- conferência: setores (geral, dieta, copa) e verificações ----------
+
+SETORES = ["GERAL", "DIETA", "COPA"]
+# a regra olha como o nome começa; o que não for geral nem copa é dieta ("nome difícil vai para dieta")
+GERAL_INICIO = ("PLANTONISTA", "LIVRE", "ACOMPANHANTE")
+GERAL_EXATOS = {"DM", "HIPERPROTEICA"}
+COPA_INICIO = ("SUCO", "MISTO", "SOBREMESA PASTOSA")
+
+ARQUIVO_SETORES = os.path.join(PASTA_APP, "setores.json")      # setor escolhido à mão para um item
+ARQUIVO_VISTOS = os.path.join(PASTA_APP, "itens_vistos.json")  # itens já impressos alguma vez
+ARQUIVO_CONFIG = os.path.join(PASTA_APP, "config.json")
+PASTA_PADRAO = r"C:\Pedidos"
+INTERVALO_PASTA_MS = 3000
+TEMPORARIOS = (".crdownload", ".tmp", ".part", ".partial", ".download")
+IGNORAR_NA_PASTA = {"desktop.ini", "thumbs.db", "registro.csv"}
+
+
+def ler_json(caminho, padrao):
+    try:
+        with open(caminho, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return padrao
+
+
+def gravar_json(caminho, dados):
+    with open(caminho, "w", encoding="utf-8") as f:
+        json.dump(dados, f, ensure_ascii=False, indent=1)
+
+
+def sem_acento(t):
+    return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn").upper()
+
+
+def setor_do_item(nome, escolhas=None):
+    if escolhas is None:
+        escolhas = ler_json(ARQUIVO_SETORES, {})
+    if escolhas.get(nome) in SETORES:
+        return escolhas[nome]
+    n = sem_acento(nome).strip()
+    if n.startswith(COPA_INICIO):
+        return "COPA"
+    if n.startswith(GERAL_INICIO) or n in GERAL_EXATOS:
+        return "GERAL"
+    return "DIETA"
+
+
+def ordenar_por_setor(itens):
+    """Geral, dieta e copa, nessa ordem. Dentro de cada setor mantém a ordem do PDF (padrão e depois específicas)."""
+    escolhas = ler_json(ARQUIVO_SETORES, {})
+    return sorted(itens, key=lambda it: SETORES.index(setor_do_item(it[0], escolhas)))
+
+
+def total_padrao_pdf(caminho_pdf):
+    """Soma da coluna PADRÃO e o número da linha TOTAL do PDF (devem ser iguais)."""
+    with pdfplumber.open(caminho_pdf) as pdf:
+        linhas = pdf.pages[0].extract_tables()[0]
+    col, soma = None, 0
+    for linha in linhas:
+        c = [limpar(x) for x in linha]
+        if "PADRÃO" in c and "ESPECÍFICAS" in c:
+            col = c.index("PADRÃO")
+            continue
+        if col is None or col + 1 >= len(c):
+            continue
+        if c[col] == "TOTAL":
+            return soma, int(c[col + 1]) if c[col + 1].isdigit() else None
+        if c[col] and c[col + 1].isdigit():
+            soma += int(c[col + 1])
+    return soma, None
+
+
+def avisos_do_pedido(p, caminho_pdf):
+    """Lista do que não está certo no pedido. Lista vazia = tudo conferido."""
+    avisos = []
+    if not p["unidade"]:
+        avisos.append("sem unidade")
+    if not p["itens"]:
+        avisos.append("nenhum item lido")
+    try:
+        dia = datetime.strptime(p["data"], "%d/%m/%Y").date()
+    except ValueError:
+        avisos.append("sem data")
+    else:
+        if dia not in (date.today(), date.today() + timedelta(days=1)):
+            avisos.append(f"data {p['data']} não é de hoje nem de amanhã")
+    try:
+        soma, total = total_padrao_pdf(caminho_pdf)
+    except Exception:
+        soma, total = None, None
+    if total is None:
+        avisos.append("não achei o TOTAL no PDF")
+    elif soma != total:
+        avisos.append(f"padrão somou {soma}, mas o PDF diz TOTAL {total}")
+    return avisos
+
+
+def chave_pedido(p):
+    return (p["unidade"], p["refeicao"], p["data"])
+
+
+def registrar(pasta, p, acao):
+    """Anota no registro.csv da pasta o que aconteceu com cada pedido (abre no Excel)."""
+    caminho = os.path.join(pasta, "registro.csv")
+    novo = not os.path.exists(caminho)
+    try:
+        with open(caminho, "a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            if novo:
+                w.writerow(["quando", "acao", "arquivo", "unidade", "refeicao", "data", "etiquetas", "avisos"])
+            w.writerow([datetime.now().strftime("%d/%m/%Y %H:%M:%S"), acao, p["arquivo"], p["unidade"],
+                        p["refeicao"], p["data"], sum(q for _, q in p["itens"]), " | ".join(p.get("avisos", []))])
+    except OSError:
+        pass   # registro aberto no Excel: não trava o programa por isso
+
+
+def ja_impressos(pasta):
+    """Chaves (unidade, refeição, data) que o registro diz que já foram impressas."""
+    chaves = set()
+    try:
+        with open(os.path.join(pasta, "registro.csv"), encoding="utf-8-sig") as f:
+            for linha in csv.DictReader(f, delimiter=";"):
+                if linha.get("acao", "").startswith("impresso"):
+                    chaves.add((linha["unidade"], linha["refeicao"], linha["data"]))
+    except OSError:
+        pass
+    return chaves
+
+
+def mover_arquivo(caminho, pasta_destino):
+    """Move sem sobrescrever (acrescenta (2), (3)... se já existir). Devolve o caminho novo ou None."""
+    os.makedirs(pasta_destino, exist_ok=True)
+    base, ext = os.path.splitext(os.path.basename(caminho))
+    destino = os.path.join(pasta_destino, base + ext)
+    n = 2
+    while os.path.exists(destino):
+        destino = os.path.join(pasta_destino, f"{base} ({n}){ext}")
+        n += 1
+    try:
+        shutil.move(caminho, destino)
+        return destino
+    except OSError:
+        return None
 
 
 # ---------- leitura do Excel (modelo requisição UAI) ----------
@@ -316,6 +483,13 @@ def montar_etiqueta_envio(logo, unidade, campos):
 
 
 def imprimir(etiquetas, nome_trabalho):
+    simular = os.environ.get("ETIQUETAS_SIMULAR")   # testes sem impressora: salva as etiquetas como imagens
+    if simular:
+        pasta = os.path.join(simular, re.sub(r'[\\/:*?"<>|]', "-", nome_trabalho))
+        os.makedirs(pasta, exist_ok=True)
+        for n, img in enumerate(etiquetas, 1):
+            img.save(os.path.join(pasta, f"{n:03}.png"))
+        return
     dc = win32ui.CreateDC()
     dc.CreatePrinterDC(NOME_IMPRESSORA)
     dpi_x = dc.GetDeviceCaps(win32con.LOGPIXELSX)
@@ -407,46 +581,50 @@ def configurar_estilo(janela):
                      font=(FONTE_UI, 9, "bold"), relief="flat", padding=(6, 5))
     estilo.map("Treeview.Heading", background=[("active", COR_FUNDO)])
 
+    estilo.configure("TNotebook", background=COR_FUNDO, borderwidth=0, tabmargins=(18, 8, 18, 0))
+    estilo.configure("TNotebook.Tab", background=COR_LINHA, foreground=COR_APAGADO,
+                     font=(FONTE_UI, 11, "bold"), padding=(18, 7), borderwidth=0)
+    estilo.map("TNotebook.Tab", background=[("selected", COR_SUPERFICIE)],
+               foreground=[("selected", COR_VERMELHO)], expand=[("selected", (0, 2, 0, 0))])
+    estilo.configure("Aviso.TLabel", background=COR_SUPERFICIE, foreground=COR_TINTA,
+                     font=(FONTE_UI, 10, "bold"), padding=(10, 6))
+
+
+def configurar_janela(janela):
+    janela.title("Etiquetas Picante")
+    altura = min(960, janela.winfo_screenheight() - 80)   # usa a tela toda que der
+    largura = min(1320, janela.winfo_screenwidth() - 40)
+    janela.geometry(f"{largura}x{altura}+20+10")
+    janela.minsize(980, 790)
+    configurar_estilo(janela)
+
 
 class App:
-    def __init__(self, janela):
+    """Aba Manual: abrir pedidos, conferir, ordenar e imprimir."""
+    texto_todos = "Imprimir todos"
+    mostrar_previa_item = True
+
+    def __init__(self, janela, pai):
         self.janela = janela
+        self.pai = pai
         self.pedidos = []   # cada pedido: nome, unidade, refeicao, data, itens, envio, qtd_envio
         self.atual = None
         self.itens = []
         self.logo = carregar_logo()
-        janela.title("Etiquetas Picante")
-        altura = min(960, janela.winfo_screenheight() - 80)   # usa a tela toda que der
-        largura = min(1320, janela.winfo_screenwidth() - 40)
-        janela.geometry(f"{largura}x{altura}+20+10")
-        janela.minsize(980, 760)
-        configurar_estilo(janela)
 
-        # ----- topo: marca, resumo e abrir pedidos -----
-        topo = ttk.Frame(janela, style="Topo.TFrame", padding=(18, 12))
+        # ----- topo -----
+        topo = ttk.Frame(pai, style="Topo.TFrame", padding=(18, 12))
         topo.pack(fill="x")
-        tk.Frame(janela, bg=COR_VERMELHO, height=3).pack(fill="x")
+        tk.Frame(pai, bg=COR_VERMELHO, height=3).pack(fill="x")
         self._logo_topo = ImageTk.PhotoImage(logo_vermelho())
         tk.Label(topo, image=self._logo_topo, bg=COR_SUPERFICIE).pack(side="left")
-        ttk.Label(topo, text="Etiquetas", style="Topo.TLabel").pack(side="left", padx=(12, 0))
-        self.resumo_geral = ttk.Label(topo, text="Nenhum pedido aberto", style="Resumo.TLabel")
-        self.resumo_geral.pack(side="left", padx=(16, 0), pady=(4, 0))
-        ttk.Button(topo, text="Abrir pedidos (PDF ou Excel)", style="Abrir.TButton",
-                   command=self.escolher_arquivo).pack(side="right")
+        self.montar_topo(topo)
 
-        corpo = ttk.Frame(janela, padding=(18, 14, 18, 0))
+        corpo = ttk.Frame(pai, padding=(18, 14, 18, 0))
         corpo.pack(fill="both", expand=True)
 
         # ----- pedidos carregados -----
-        cab_pedidos = ttk.Frame(corpo)
-        cab_pedidos.pack(fill="x")
-        ttk.Label(cab_pedidos, text="Pedidos abertos", style="Secao.TLabel").pack(side="left")
-        ttk.Button(cab_pedidos, text="Remover pedido", command=self.remover_pedido).pack(side="right")
-        self.tabela_pedidos = self.criar_tabela(
-            corpo, (("unidade", "Unidade", 260, "w"), ("refeicao", "Refeição", 160, "w"),
-                    ("data", "Data", 120, "center"), ("etiq", "Etiquetas", 100, "e")), altura=3)
-        self.tabela_pedidos.master.pack(fill="x", pady=(6, 12))
-        self.tabela_pedidos.bind("<<TreeviewSelect>>", lambda e: self.selecionar_pedido())
+        self.montar_pedidos(corpo)
 
         # ----- dados do pedido selecionado -----
         campos = ttk.Frame(corpo)
@@ -469,7 +647,7 @@ class App:
         ttk.Label(cab_itens, text="Etiquetas do pedido", style="Secao.TLabel").pack(side="left")
         self.total = ttk.Label(cab_itens, text="", style="Total.TLabel")
         self.total.pack(side="right")
-        self.lista = self.criar_tabela(coluna_itens, (("qtd", "Qtd", 60, "e"), ("item", "Item", 420, "w")), altura=6)
+        self.lista = self.criar_tabela(coluna_itens, self.colunas_itens(), altura=6)
         self.lista.master.pack(fill="both", expand=True, pady=(6, 0))
         self.lista.bind("<<TreeviewSelect>>", lambda e: self.atualizar_previa())
         self.lista.bind("<Double-1>", lambda e: self.alterar_quantidade())
@@ -478,22 +656,18 @@ class App:
         # barra de ferramentas da lista: ordem | edição | ordem padrão
         botoes = ttk.Frame(meio)
         botoes.pack(side="bottom", fill="x", pady=(8, 0), before=coluna_itens)
-        grupos = ((("⏫ Topo", lambda: self.mover("topo")), ("▲ Subir", lambda: self.mover(-1)),
-                   ("▼ Descer", lambda: self.mover(1)), ("⏬ Fim", lambda: self.mover("fim"))),
-                  (("➕ Adicionar", self.adicionar_item), ("✏ Quantidade", self.alterar_quantidade),
-                   ("✖ Excluir", self.excluir_item)),
-                  (("Salvar ordem padrão", self.salvar_ordem_padrao),))
-        for n, grupo in enumerate(grupos):
+        for n, grupo in enumerate(self.grupos_ferramentas()):
             if n:
                 ttk.Separator(botoes, orient="vertical").pack(side="left", fill="y", padx=10, pady=4)
             for texto_botao, acao in grupo:
                 ttk.Button(botoes, text=texto_botao, style="Ferramenta.TButton", width=-1,
                            command=acao).pack(side="left", padx=(0, 4))
 
-        coluna_previa = ttk.Frame(meio, padding=(14, 0, 0, 0))
-        coluna_previa.pack(side="left", fill="y")
-        ttk.Label(coluna_previa, text="Prévia da etiqueta", style="Secao.TLabel").pack(anchor="w")
-        self.previa_item = self.criar_previa(coluna_previa)
+        if self.mostrar_previa_item:
+            coluna_previa = ttk.Frame(meio, padding=(14, 0, 0, 0))
+            coluna_previa.pack(side="left", fill="y")
+            ttk.Label(coluna_previa, text="Prévia da etiqueta", style="Secao.TLabel").pack(anchor="w")
+            self.previa_item = self.criar_previa(coluna_previa)
 
         # ----- etiqueta de envio: coluna compacta à direita, para a lista ganhar altura -----
         quadro_envio = ttk.LabelFrame(meio, text=" Etiqueta de envio ", style="Card.TLabelframe", padding=(8, 4))
@@ -514,11 +688,11 @@ class App:
         self.previa_envio.grid(row=4, column=0, columnspan=4, pady=(6, 2))
 
         # ----- rodapé: impressão -----
-        rodape = ttk.Frame(janela, padding=(18, 12, 18, 16))
+        rodape = ttk.Frame(pai, padding=(18, 12, 18, 16))
         rodape.pack(side="bottom", fill="x", before=corpo)
         self.teste = tk.BooleanVar(value=False)
         ttk.Checkbutton(rodape, text="Modo teste: imprimir só 1 de cada", variable=self.teste).pack(side="left")
-        self.botao_todos = ttk.Button(rodape, text="Imprimir todos", style="Secundario.TButton",
+        self.botao_todos = ttk.Button(rodape, text=self.texto_todos, style="Secundario.TButton",
                                       state="disabled", command=self.imprimir_todos)
         self.botao_todos.pack(side="right")
         self.botao_imprimir = ttk.Button(rodape, text="Imprimir este pedido", style="Principal.TButton",
@@ -528,9 +702,58 @@ class App:
         for var in (self.unidade, self.refeicao, self.data, *self.envio.values()):
             var.trace_add("write", lambda *_: self.atualizar_previa())
 
-        for caminho in sys.argv[1:]:
-            self.carregar(caminho)
         self.atualizar_pedidos(0)
+
+    # ----- partes que a aba Conferência troca -----
+
+    def montar_topo(self, topo):
+        ttk.Label(topo, text="Etiquetas", style="Topo.TLabel").pack(side="left", padx=(12, 0))
+        self.resumo_geral = ttk.Label(topo, text="Nenhum pedido aberto", style="Resumo.TLabel")
+        self.resumo_geral.pack(side="left", padx=(16, 0), pady=(4, 0))
+        ttk.Button(topo, text="Abrir pedidos (PDF ou Excel)", style="Abrir.TButton",
+                   command=self.escolher_arquivo).pack(side="right")
+
+    def montar_pedidos(self, corpo):
+        cab_pedidos = ttk.Frame(corpo)
+        cab_pedidos.pack(fill="x")
+        ttk.Label(cab_pedidos, text="Pedidos abertos", style="Secao.TLabel").pack(side="left")
+        ttk.Button(cab_pedidos, text="Remover pedido", command=self.remover_pedido).pack(side="right")
+        self.tabela_pedidos = self.criar_tabela(
+            corpo, (("unidade", "Unidade", 260, "w"), ("refeicao", "Refeição", 160, "w"),
+                    ("data", "Data", 120, "center"), ("etiq", "Etiquetas", 100, "e")), altura=3)
+        self.tabela_pedidos.master.pack(fill="x", pady=(6, 12))
+        self.tabela_pedidos.bind("<<TreeviewSelect>>", lambda e: self.selecionar_pedido())
+
+    def colunas_itens(self):
+        return (("qtd", "Qtd", 60, "e"), ("item", "Item", 420, "w"))
+
+    def grupos_ferramentas(self):
+        return ((("⏫ Topo", lambda: self.mover("topo")), ("▲ Subir", lambda: self.mover(-1)),
+                 ("▼ Descer", lambda: self.mover(1)), ("⏬ Fim", lambda: self.mover("fim"))),
+                (("➕ Adicionar", self.adicionar_item), ("✏ Quantidade", self.alterar_quantidade),
+                 ("✖ Excluir", self.excluir_item)),
+                (("Salvar ordem padrão", self.salvar_ordem_padrao),))
+
+    def ordenar_itens(self, itens):
+        return ordenar(itens)
+
+    def valores_pedido(self, p):
+        return (p["unidade"] or p["arquivo"], p["refeicao"], p["data"], sum(q for _, q in p["itens"]))
+
+    def tags_pedido(self, i, p):
+        return ("zebra",) if i % 2 else ()
+
+    def valores_item(self, nome, qtd):
+        return (qtd, nome)
+
+    def tags_item(self, i, nome):
+        return ("zebra",) if i % 2 else ()
+
+    def valores_vazio(self, texto_vazio):
+        return ("", texto_vazio)
+
+    def texto_total(self):
+        return f"{sum(q for _, q in self.itens)} etiquetas"
 
     # ----- peças da tela -----
 
@@ -540,7 +763,7 @@ class App:
                               selectmode="browse", height=altura or 10)
         for chave, titulo, largura, alinhamento in colunas:
             tabela.heading(chave, text=titulo, anchor=alinhamento)
-            tabela.column(chave, width=largura, anchor=alinhamento, stretch=(chave in ("unidade", "item")))
+            tabela.column(chave, width=largura, anchor=alinhamento, stretch=(chave in ("unidade", "item", "aviso")))
         tabela.tag_configure("zebra", background=COR_ZEBRA)
         tabela.tag_configure("vazio", foreground=COR_APAGADO)
         rolagem = ttk.Scrollbar(moldura, orient="vertical", command=tabela.yview)
@@ -571,11 +794,12 @@ class App:
         unidade = self.unidade.get().strip().upper()
         i = self.item_selecionado()
         nome = self.itens[i if i is not None else 0][0] if self.itens else ""
-        etiqueta = None
-        if self.atual and nome:
-            etiqueta = montar_etiqueta(self.logo, unidade, self.refeicao.get().strip().upper(),
-                                       nome, self.data.get().strip())
-        self.mostrar_imagem(self.previa_item, etiqueta)
+        if hasattr(self, "previa_item"):
+            etiqueta = None
+            if self.atual and nome:
+                etiqueta = montar_etiqueta(self.logo, unidade, self.refeicao.get().strip().upper(),
+                                           nome, self.data.get().strip())
+            self.mostrar_imagem(self.previa_item, etiqueta)
         envio = None
         if self.atual:
             campos = {c: self.envio[c].get().strip().upper() for c in CAMPOS_ENVIO}
@@ -595,14 +819,16 @@ class App:
         self.atualizar_pedidos(primeiro_novo)
 
     def novo_pedido(self, arquivo, unidade, refeicao, data, itens, envio=None):
-        self.pedidos.append({
+        p = {
             "nome": f"{unidade or arquivo} | {refeicao} | {data}",
             "arquivo": arquivo,
             "unidade": unidade, "refeicao": refeicao, "data": data,
-            "itens": ordenar(itens),
+            "itens": self.ordenar_itens(itens),
             "envio": campos_envio(envio or {}, data),
             "qtd_envio": "1" if envio else "0",
-        })
+        }
+        self.pedidos.append(p)
+        return p
 
     def carregar(self, caminho):
         arquivo = os.path.basename(caminho)
@@ -682,9 +908,7 @@ class App:
         tabela = self.tabela_pedidos
         tabela.delete(*tabela.get_children())
         for i, p in enumerate(self.pedidos):
-            tabela.insert("", "end", iid=str(i), tags=("zebra",) if i % 2 else (),
-                          values=(p["unidade"] or p["arquivo"], p["refeicao"], p["data"],
-                                  sum(q for _, q in p["itens"])))
+            tabela.insert("", "end", iid=str(i), tags=self.tags_pedido(i, p), values=self.valores_pedido(p))
         self.atualizar_resumo()
         self.botao_todos.config(state="normal" if self.pedidos else "disabled")
         if not self.pedidos:
@@ -752,20 +976,20 @@ class App:
         self.botao_imprimir.config(state="normal" if self.atual else "disabled")
         if self.atual:
             # mantém a contagem da tabela de pedidos em dia
-            i = self.pedidos.index(self.atual)
+            i = next(k for k, p in enumerate(self.pedidos) if p is self.atual)
             if self.tabela_pedidos.exists(str(i)):
                 self.tabela_pedidos.set(str(i), "etiq", sum(q for _, q in self.itens))
             self.atualizar_resumo()
         if not self.itens:
             texto_vazio = "Nenhum item. Use Adicionar para incluir manualmente." if self.atual \
                 else "Abra um ou mais pedidos para começar."
-            self.lista.insert("", "end", iid="vazio", values=("", texto_vazio), tags=("vazio",))
+            self.lista.insert("", "end", iid="vazio", values=self.valores_vazio(texto_vazio), tags=("vazio",))
             self.total.config(text="")
             self.atualizar_previa()
             return
         for i, (nome, qtd) in enumerate(self.itens):
-            self.lista.insert("", "end", iid=str(i), values=(qtd, nome), tags=("zebra",) if i % 2 else ())
-        self.total.config(text=f"{sum(q for _, q in self.itens)} etiquetas")
+            self.lista.insert("", "end", iid=str(i), values=self.valores_item(nome, qtd), tags=self.tags_item(i, nome))
+        self.total.config(text=self.texto_total())
         if selecionado is not None:
             self.lista.selection_set(str(selecionado))
             self.lista.see(str(selecionado))
@@ -866,14 +1090,17 @@ class App:
     def imprimir_lista(self, pedidos):
         self.guardar_atual()
         if not messagebox.askyesno("Confirmar", "Imprimir?\n\n" + "\n".join(self.resumo(p) for p in pedidos)):
-            return
+            return []
+        feitos = []
         for p in pedidos:
             try:
                 self.imprimir_pedido(p, self.logo)
             except Exception as erro:
                 messagebox.showerror("Erro", f"Falha ao imprimir {p['nome']}:\n{erro}")
-                return
+                return feitos
+            feitos.append(p)
         messagebox.showinfo("Pronto", f"{len(pedidos)} pedido(s) enviado(s) para a impressora.")
+        return feitos
 
     def imprimir_atual(self):
         if self.atual:
@@ -884,6 +1111,350 @@ class App:
             self.imprimir_lista(self.pedidos)
 
 
+COR_SETOR = {"GERAL": "#E7F0FB", "DIETA": "#FFF3DD", "COPA": "#E6F4E9"}
+ICONE_STATUS = {"ok": "✅", "atencao": "⚠️", "erro": "❌", "impresso": "✔"}
+
+
+class Conferencia(App):
+    """Aba Conferência: os PDFs que caem na pasta entram sozinhos, já em geral/dieta/copa.
+    Nada é impresso sem o clique de quem confere."""
+    texto_todos = "Imprimir todos os ✅"
+    mostrar_previa_item = False   # tela de bater o olho: lista grande, só a prévia da salada
+
+    def __init__(self, janela, pai, abas):
+        self.abas = abas
+        self.pasta = ler_json(ARQUIVO_CONFIG, {}).get("pasta") or PASTA_PADRAO
+        self.monitorando = False   # sempre começa desligado
+        self._agendado = None
+        self.tamanhos = {}         # tamanho visto na última olhada (espera o download terminar)
+        self.escolhas = ler_json(ARQUIVO_SETORES, {})
+        self.vistos = set(ler_json(ARQUIVO_VISTOS, []))
+        super().__init__(janela, pai)
+        estilo = ttk.Style(janela)
+        estilo.configure("Conferencia.Treeview", rowheight=32, font=(FONTE_UI, 12))
+        estilo.configure("Conferencia.Treeview.Heading", font=(FONTE_UI, 10, "bold"))
+        self.lista.configure(style="Conferencia.Treeview")
+        for setor, cor in COR_SETOR.items():
+            self.lista.tag_configure(setor, background=cor)
+        self.lista.tag_configure("novo", font=(FONTE_UI, 12, "bold"))
+        self.tabela_pedidos.tag_configure("atencao", foreground="#9A5B00")
+        self.tabela_pedidos.tag_configure("erro", foreground=COR_VERMELHO)
+        self.tabela_pedidos.tag_configure("impresso", foreground=COR_APAGADO)
+
+    # ----- tela -----
+
+    def montar_topo(self, topo):
+        ttk.Label(topo, text="Conferência", style="Topo.TLabel").pack(side="left", padx=(12, 0))
+        self.resumo_geral = ttk.Label(topo, text="", style="Resumo.TLabel")
+        self.resumo_geral.pack(side="left", padx=(16, 0), pady=(4, 0))
+        self.botao_monitor = ttk.Button(topo, text="▶ Ligar monitoramento", style="Abrir.TButton",
+                                        command=self.alternar_monitor)
+        self.botao_monitor.pack(side="right")
+        ttk.Button(topo, text="Trocar pasta", command=self.trocar_pasta).pack(side="right", padx=(0, 8))
+        self.rotulo_pasta = ttk.Label(topo, text="", style="Resumo.TLabel")
+        self.rotulo_pasta.pack(side="right", padx=(0, 10))
+        self.atualizar_rotulo_pasta()
+
+    def montar_pedidos(self, corpo):
+        cab = ttk.Frame(corpo)
+        cab.pack(fill="x")
+        ttk.Label(cab, text="Pedidos que chegaram na pasta", style="Secao.TLabel").pack(side="left")
+        ttk.Button(cab, text="Remover da lista", command=self.remover_pedido).pack(side="right")
+        ttk.Button(cab, text="Abrir PDF", command=self.abrir_pdf).pack(side="right", padx=(0, 6))
+        self.tabela_pedidos = self.criar_tabela(
+            corpo, (("st", "", 44, "center"), ("unidade", "Unidade", 220, "w"), ("refeicao", "Refeição", 110, "w"),
+                    ("data", "Data", 100, "center"), ("etiq", "Etiquetas", 80, "e"),
+                    ("aviso", "Conferência", 320, "w")), altura=4)
+        self.tabela_pedidos.master.pack(fill="x", pady=(6, 8))
+        self.tabela_pedidos.bind("<<TreeviewSelect>>", lambda e: self.selecionar_pedido())
+        self.aviso = ttk.Label(corpo, text="", style="Aviso.TLabel", anchor="w")
+        self.aviso.pack(fill="x", pady=(0, 10))
+
+    def colunas_itens(self):
+        return (("setor", "Setor", 80, "w"), ("qtd", "Qtd", 60, "e"), ("item", "Item", 700, "w"),
+                ("novo", "Novo", 60, "center"))
+
+    def valores_vazio(self, texto_vazio):
+        return ("", "", texto_vazio, "")
+
+    def texto_total(self):
+        por_setor = {s: 0 for s in SETORES}
+        for nome, qtd in self.itens:
+            por_setor[setor_do_item(nome, self.escolhas)] += qtd
+        partes = "   ·   ".join(f"{s.capitalize()} {n}" for s, n in por_setor.items())
+        return f"{partes}   =   {sum(por_setor.values())} etiquetas"
+
+    def grupos_ferramentas(self):
+        grupos = super().grupos_ferramentas()
+        return grupos[:2] + ((("⇄ Mudar setor", self.mudar_setor),),)
+
+    def status(self, p):
+        if p.get("impresso"):
+            return "impresso"
+        if p.get("erro"):
+            return "erro"
+        return "atencao" if p.get("avisos") else "ok"
+
+    def valores_pedido(self, p):
+        st = self.status(p)
+        if st == "impresso":
+            texto_aviso = f"impresso às {p['impresso']}"
+        else:
+            texto_aviso = "; ".join(p.get("avisos", [])) or "tudo certo"
+        return (ICONE_STATUS[st], p["unidade"] or p["arquivo"], p["refeicao"], p["data"],
+                sum(q for _, q in p["itens"]), texto_aviso)
+
+    def tags_pedido(self, i, p):
+        return (self.status(p),)
+
+    def valores_item(self, nome, qtd):
+        return (setor_do_item(nome, self.escolhas).capitalize(), qtd, nome, "🆕" if nome not in self.vistos else "")
+
+    def tags_item(self, i, nome):
+        tags = (setor_do_item(nome, self.escolhas),)
+        return tags + ("novo",) if nome not in self.vistos else tags
+
+    def mostrar_pedido(self, p):
+        super().mostrar_pedido(p)
+        if not p:
+            texto_aviso, cor = "Ligue o monitoramento e coloque os PDFs na pasta. Eles aparecem aqui sozinhos.", COR_APAGADO
+        elif p.get("impresso"):
+            texto_aviso, cor = f"✔ Impresso às {p['impresso']}. Se precisar, dá para imprimir de novo.", COR_APAGADO
+        elif p.get("erro"):
+            texto_aviso, cor = "❌ " + "; ".join(p["avisos"]), COR_VERMELHO
+        elif p.get("avisos"):
+            texto_aviso, cor = "⚠️ Conferir: " + "; ".join(p["avisos"]), "#9A5B00"
+        else:
+            texto_aviso, cor = "✅ TOTAL confere e a data está certa. Confira a ordem e imprima.", "#1E7B34"
+        self.aviso.config(text=texto_aviso, foreground=cor)
+
+    def atualizar_resumo(self):
+        contagem = {st: 0 for st in ICONE_STATUS}
+        for p in self.pedidos:
+            contagem[self.status(p)] += 1
+        pendentes = len(self.pedidos) - contagem["impresso"]
+        if not self.pedidos:
+            self.resumo_geral.config(text="Nenhum pedido recebido")
+        else:
+            self.resumo_geral.config(text=f"{pendentes} para conferir  ·  ✅ {contagem['ok']}  ⚠️ {contagem['atencao']}"
+                                          f"  ❌ {contagem['erro']}  ·  ✔ {contagem['impresso']} impresso(s)")
+        self.abas.tab(self.pai, text=f"  Conferência ({pendentes})  " if pendentes else "  Conferência  ")
+
+    def indice_atual(self):
+        return next((i for i, p in enumerate(self.pedidos) if p is self.atual), None)
+
+    # ----- pasta -----
+
+    def atualizar_rotulo_pasta(self, erro=None):
+        if erro:
+            self.rotulo_pasta.config(text=f"Erro ao olhar a pasta: {erro}", foreground=COR_VERMELHO)
+        elif self.monitorando:
+            self.rotulo_pasta.config(text=f"● Olhando a pasta  {self.pasta}", foreground=COR_VERMELHO)
+        else:
+            self.rotulo_pasta.config(text=f"○ Desligado  {self.pasta}", foreground=COR_APAGADO)
+
+    def alternar_monitor(self):
+        if self.monitorando:
+            self.monitorando = False
+            if self._agendado:
+                self.janela.after_cancel(self._agendado)
+                self._agendado = None
+            self.botao_monitor.config(text="▶ Ligar monitoramento")
+        else:
+            try:
+                os.makedirs(self.pasta, exist_ok=True)
+            except OSError as erro:
+                messagebox.showerror("Pasta", f"Não consegui usar a pasta {self.pasta}:\n{erro}")
+                return
+            self.monitorando = True
+            self.botao_monitor.config(text="■ Desligar monitoramento")
+            self.verificar_pasta()
+        self.atualizar_rotulo_pasta()
+
+    def trocar_pasta(self):
+        nova = filedialog.askdirectory(title="Pasta onde os pedidos serão colocados",
+                                       initialdir=self.pasta if os.path.isdir(self.pasta) else None)
+        if not nova:
+            return
+        self.pasta = os.path.normpath(nova)
+        config = ler_json(ARQUIVO_CONFIG, {})
+        config["pasta"] = self.pasta
+        gravar_json(ARQUIVO_CONFIG, config)
+        self.tamanhos.clear()
+        self.atualizar_rotulo_pasta()
+
+    def verificar_pasta(self):
+        self._agendado = None
+        if not self.monitorando:
+            return
+        try:
+            self.ler_pasta()
+            self.atualizar_rotulo_pasta()
+        except Exception as erro:
+            self.atualizar_rotulo_pasta(erro)
+        self._agendado = self.janela.after(INTERVALO_PASTA_MS, self.verificar_pasta)
+
+    def ler_pasta(self):
+        na_lista = {os.path.normcase(p.get("caminho", "")) for p in self.pedidos}
+        chegaram = []
+        for nome in sorted(os.listdir(self.pasta)):
+            caminho = os.path.join(self.pasta, nome)
+            if (not os.path.isfile(caminho) or nome.lower() in IGNORAR_NA_PASTA or nome.startswith(("~$", "."))
+                    or nome.lower().endswith(TEMPORARIOS) or os.path.normcase(caminho) in na_lista):
+                continue
+            try:
+                tamanho = os.path.getsize(caminho)
+            except OSError:
+                continue
+            if tamanho == 0 or self.tamanhos.get(caminho) != tamanho:
+                self.tamanhos[caminho] = tamanho   # ainda pode estar copiando: olha de novo na próxima volta
+                continue
+            self.tamanhos.pop(caminho, None)
+            chegaram.append(self.receber(caminho))
+        if chegaram:
+            self.avisar_chegada(chegaram)
+
+    def receber(self, caminho):
+        arquivo = os.path.basename(caminho)
+        if not arquivo.lower().endswith(".pdf"):
+            return self.recusar(caminho, "não é PDF (Excel e outros: use a aba Manual). Movido para Verificar")
+        try:
+            unidade, data, refeicao, itens, envio = ler_pedido(caminho)
+        except Exception:
+            return self.recusar(caminho, "não consegui ler: modelo de pedido desconhecido ou PDF com problema. "
+                                         "Movido para Verificar")
+        p = self.novo_pedido(arquivo, unidade, refeicao, data, itens, envio)
+        p["caminho"] = caminho
+        p["avisos"] = avisos_do_pedido(p, caminho)
+        chave = chave_pedido(p)
+        if chave in ja_impressos(self.pasta):
+            p["avisos"].append("já foi impresso um pedido igual (mesma unidade, refeição e data)")
+        elif any(chave_pedido(o) == chave for o in self.pedidos if o is not p and not o.get("erro")):
+            p["avisos"].append("pedido repetido na lista")
+        registrar(self.pasta, p, "recebido")
+        return p
+
+    def recusar(self, caminho, motivo):
+        p = self.novo_pedido(os.path.basename(caminho), "", "", "", [])
+        p["erro"] = True
+        p["avisos"] = [motivo]
+        p["caminho"] = mover_arquivo(caminho, os.path.join(self.pasta, "Verificar")) or caminho
+        registrar(self.pasta, p, "erro")
+        return p
+
+    def avisar_chegada(self, chegaram):
+        self.guardar_atual()
+        selecionar = self.indice_atual()
+        if selecionar is None:   # não estava conferindo nada: já abre o primeiro que chegou
+            selecionar = next(i for i, p in enumerate(self.pedidos) if p is chegaram[0])
+        self.atualizar_pedidos(selecionar)
+        self.abas.select(self.pai)
+        self.janela.bell()
+        try:   # pisca o programa na barra de tarefas até alguém olhar
+            hwnd = int(self.janela.wm_frame(), 16)
+            win32gui.FlashWindowEx(hwnd, win32con.FLASHW_ALL | win32con.FLASHW_TIMERNOFG, 0, 0)
+        except Exception:
+            pass
+
+    # ----- ações -----
+
+    def mudar_setor(self):
+        i = self.item_selecionado()
+        if i is None:
+            messagebox.showinfo("Mudar setor", "Clique primeiro no item que quer mudar de setor.")
+            return
+        nome = self.itens[i][0]
+        atual = setor_do_item(nome, self.escolhas)
+        novo = SETORES[(SETORES.index(atual) + 1) % len(SETORES)]
+        self.escolhas[nome] = novo
+        gravar_json(ARQUIVO_SETORES, self.escolhas)   # da próxima vez esse item já cai no setor escolhido
+        self.itens[:] = ordenar_por_setor(self.itens)
+        self.atualizar_lista(next(k for k, (n, _) in enumerate(self.itens) if n == nome))
+
+    def abrir_pdf(self):
+        p = self.atual
+        if not p or not p.get("caminho"):
+            return
+        if not os.path.exists(p["caminho"]):
+            messagebox.showwarning("Abrir PDF", f"Não achei o arquivo:\n{p['caminho']}")
+            return
+        os.startfile(p["caminho"])
+
+    def remover_pedido(self):
+        i = self.pedido_selecionado()
+        if i is None:
+            return
+        p = self.pedidos[i]
+        vai_mover = not p.get("impresso") and not p.get("erro")
+        pergunta = f"Tirar o pedido da lista?\n{p['nome']}"
+        if vai_mover:
+            pergunta += "\n\nO PDF vai para a pasta Verificar."
+        if not messagebox.askyesno("Remover", pergunta):
+            return
+        if vai_mover:
+            novo = mover_arquivo(p["caminho"], os.path.join(self.pasta, "Verificar"))
+            if not novo:
+                messagebox.showwarning("Remover", "Não consegui mover o PDF (está aberto em outro programa?).")
+                return
+            p["caminho"] = novo
+            registrar(self.pasta, p, "removido")
+        self.pedidos.pop(i)
+        self.atual = None
+        self.atualizar_pedidos(i)
+
+    def imprimir_atual(self):
+        p = self.atual
+        if not p:
+            return
+        if p.get("erro"):
+            messagebox.showinfo("Imprimir", "Este arquivo não foi lido. Abra o PDF e faça pela aba Manual.")
+            return
+        if p.get("impresso") and not messagebox.askyesno(
+                "Reimprimir", f"Este pedido já foi impresso às {p['impresso']}. Imprimir de novo?"):
+            return
+        self.imprimir_lista([p])
+
+    def imprimir_todos(self):
+        prontos = [p for p in self.pedidos if self.status(p) == "ok"]
+        if not prontos:
+            messagebox.showinfo("Imprimir", "Nenhum pedido ✅ esperando impressão.\n"
+                                            "Os ⚠️ você imprime um de cada vez, depois de conferir.")
+            return
+        self.imprimir_lista(prontos)
+
+    def imprimir_lista(self, pedidos):
+        teste = self.teste.get()
+        feitos = super().imprimir_lista(pedidos)
+        if not feitos:
+            return feitos
+        hora = datetime.now().strftime("%H:%M") + (" (teste)" if teste else "")
+        destino = os.path.join(self.pasta, "Impressos", date.today().strftime("%Y-%m-%d"))
+        for p in feitos:
+            reimpressao = bool(p.get("impresso"))
+            p["impresso"] = hora
+            if not reimpressao:
+                p["caminho"] = mover_arquivo(p["caminho"], destino) or p["caminho"]
+            if teste:
+                registrar(self.pasta, p, "teste")   # teste não conta como impresso de verdade
+            else:
+                registrar(self.pasta, p, "impresso de novo" if reimpressao else "impresso")
+                self.vistos.update(nome for nome, _ in p["itens"])
+        gravar_json(ARQUIVO_VISTOS, sorted(self.vistos))
+        self.atualizar_pedidos(self.indice_atual())
+        return feitos
+
+
 janela = tk.Tk()
-App(janela)
+configurar_janela(janela)
+abas = ttk.Notebook(janela)
+abas.pack(fill="both", expand=True)
+aba_manual = ttk.Frame(abas)
+aba_conferencia = ttk.Frame(abas)
+abas.add(aba_manual, text="  Manual  ")
+abas.add(aba_conferencia, text="  Conferência  ")
+manual = App(janela, aba_manual)
+for caminho_inicial in sys.argv[1:]:
+    manual.carregar(caminho_inicial)
+manual.atualizar_pedidos(0)
+Conferencia(janela, aba_conferencia, abas)
 janela.mainloop()
