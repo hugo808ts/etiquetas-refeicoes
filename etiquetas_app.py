@@ -51,9 +51,13 @@ def salvar_ordem(nomes):
 
 
 def ordenar(itens):
+    """Geral, dieta e copa, nessa ordem. Dentro de cada setor vale a ordem padrão salva;
+    o que não está nela fica na ordem do pedido (padrão e depois específicas)."""
     ordem = carregar_ordem()
     posicao = {nome: i for i, nome in enumerate(ordem)}
-    return sorted(itens, key=lambda it: posicao.get(it[0], len(ordem)))
+    escolhas = ler_json(ARQUIVO_SETORES, {})
+    return sorted(itens, key=lambda it: (SETORES.index(setor_do_item(it[0], escolhas)),
+                                         posicao.get(it[0], len(ordem))))
 
 
 # Itens da planilha que não geram etiqueta
@@ -598,6 +602,7 @@ def configurar_janela(janela):
 class App:
     """Aba Manual: abrir pedidos, conferir, ordenar e imprimir."""
     texto_todos = "Imprimir todos"
+    mostrar_previa_item = True
 
     def __init__(self, janela, pai):
         self.janela = janela
@@ -658,10 +663,11 @@ class App:
                 ttk.Button(botoes, text=texto_botao, style="Ferramenta.TButton", width=-1,
                            command=acao).pack(side="left", padx=(0, 4))
 
-        coluna_previa = ttk.Frame(meio, padding=(14, 0, 0, 0))
-        coluna_previa.pack(side="left", fill="y")
-        ttk.Label(coluna_previa, text="Prévia da etiqueta", style="Secao.TLabel").pack(anchor="w")
-        self.previa_item = self.criar_previa(coluna_previa)
+        if self.mostrar_previa_item:
+            coluna_previa = ttk.Frame(meio, padding=(14, 0, 0, 0))
+            coluna_previa.pack(side="left", fill="y")
+            ttk.Label(coluna_previa, text="Prévia da etiqueta", style="Secao.TLabel").pack(anchor="w")
+            self.previa_item = self.criar_previa(coluna_previa)
 
         # ----- etiqueta de envio: coluna compacta à direita, para a lista ganhar altura -----
         quadro_envio = ttk.LabelFrame(meio, text=" Etiqueta de envio ", style="Card.TLabelframe", padding=(8, 4))
@@ -743,6 +749,12 @@ class App:
     def tags_item(self, i, nome):
         return ("zebra",) if i % 2 else ()
 
+    def valores_vazio(self, texto_vazio):
+        return ("", texto_vazio)
+
+    def texto_total(self):
+        return f"{sum(q for _, q in self.itens)} etiquetas"
+
     # ----- peças da tela -----
 
     def criar_tabela(self, pai, colunas, altura=None):
@@ -782,11 +794,12 @@ class App:
         unidade = self.unidade.get().strip().upper()
         i = self.item_selecionado()
         nome = self.itens[i if i is not None else 0][0] if self.itens else ""
-        etiqueta = None
-        if self.atual and nome:
-            etiqueta = montar_etiqueta(self.logo, unidade, self.refeicao.get().strip().upper(),
-                                       nome, self.data.get().strip())
-        self.mostrar_imagem(self.previa_item, etiqueta)
+        if hasattr(self, "previa_item"):
+            etiqueta = None
+            if self.atual and nome:
+                etiqueta = montar_etiqueta(self.logo, unidade, self.refeicao.get().strip().upper(),
+                                           nome, self.data.get().strip())
+            self.mostrar_imagem(self.previa_item, etiqueta)
         envio = None
         if self.atual:
             campos = {c: self.envio[c].get().strip().upper() for c in CAMPOS_ENVIO}
@@ -963,20 +976,20 @@ class App:
         self.botao_imprimir.config(state="normal" if self.atual else "disabled")
         if self.atual:
             # mantém a contagem da tabela de pedidos em dia
-            i = self.pedidos.index(self.atual)
+            i = next(k for k, p in enumerate(self.pedidos) if p is self.atual)
             if self.tabela_pedidos.exists(str(i)):
                 self.tabela_pedidos.set(str(i), "etiq", sum(q for _, q in self.itens))
             self.atualizar_resumo()
         if not self.itens:
             texto_vazio = "Nenhum item. Use Adicionar para incluir manualmente." if self.atual \
                 else "Abra um ou mais pedidos para começar."
-            self.lista.insert("", "end", iid="vazio", values=("", texto_vazio), tags=("vazio",))
+            self.lista.insert("", "end", iid="vazio", values=self.valores_vazio(texto_vazio), tags=("vazio",))
             self.total.config(text="")
             self.atualizar_previa()
             return
         for i, (nome, qtd) in enumerate(self.itens):
             self.lista.insert("", "end", iid=str(i), values=self.valores_item(nome, qtd), tags=self.tags_item(i, nome))
-        self.total.config(text=f"{sum(q for _, q in self.itens)} etiquetas")
+        self.total.config(text=self.texto_total())
         if selecionado is not None:
             self.lista.selection_set(str(selecionado))
             self.lista.see(str(selecionado))
@@ -1106,6 +1119,7 @@ class Conferencia(App):
     """Aba Conferência: os PDFs que caem na pasta entram sozinhos, já em geral/dieta/copa.
     Nada é impresso sem o clique de quem confere."""
     texto_todos = "Imprimir todos os ✅"
+    mostrar_previa_item = False   # tela de bater o olho: lista grande, só a prévia da salada
 
     def __init__(self, janela, pai, abas):
         self.abas = abas
@@ -1116,9 +1130,13 @@ class Conferencia(App):
         self.escolhas = ler_json(ARQUIVO_SETORES, {})
         self.vistos = set(ler_json(ARQUIVO_VISTOS, []))
         super().__init__(janela, pai)
+        estilo = ttk.Style(janela)
+        estilo.configure("Conferencia.Treeview", rowheight=32, font=(FONTE_UI, 12))
+        estilo.configure("Conferencia.Treeview.Heading", font=(FONTE_UI, 10, "bold"))
+        self.lista.configure(style="Conferencia.Treeview")
         for setor, cor in COR_SETOR.items():
             self.lista.tag_configure(setor, background=cor)
-        self.lista.tag_configure("novo", font=(FONTE_UI, 10, "bold"))
+        self.lista.tag_configure("novo", font=(FONTE_UI, 12, "bold"))
         self.tabela_pedidos.tag_configure("atencao", foreground="#9A5B00")
         self.tabela_pedidos.tag_configure("erro", foreground=COR_VERMELHO)
         self.tabela_pedidos.tag_configure("impresso", foreground=COR_APAGADO)
@@ -1153,15 +1171,22 @@ class Conferencia(App):
         self.aviso.pack(fill="x", pady=(0, 10))
 
     def colunas_itens(self):
-        return (("setor", "Setor", 70, "w"), ("qtd", "Qtd", 50, "e"), ("item", "Item", 420, "w"),
-                ("novo", "Novo", 50, "center"))
+        return (("setor", "Setor", 80, "w"), ("qtd", "Qtd", 60, "e"), ("item", "Item", 700, "w"),
+                ("novo", "Novo", 60, "center"))
+
+    def valores_vazio(self, texto_vazio):
+        return ("", "", texto_vazio, "")
+
+    def texto_total(self):
+        por_setor = {s: 0 for s in SETORES}
+        for nome, qtd in self.itens:
+            por_setor[setor_do_item(nome, self.escolhas)] += qtd
+        partes = "   ·   ".join(f"{s.capitalize()} {n}" for s, n in por_setor.items())
+        return f"{partes}   =   {sum(por_setor.values())} etiquetas"
 
     def grupos_ferramentas(self):
         grupos = super().grupos_ferramentas()
         return grupos[:2] + ((("⇄ Mudar setor", self.mudar_setor),),)
-
-    def ordenar_itens(self, itens):
-        return ordenar_por_setor(itens)
 
     def status(self, p):
         if p.get("impresso"):
