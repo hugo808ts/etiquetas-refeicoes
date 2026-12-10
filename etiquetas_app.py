@@ -330,7 +330,7 @@ def ler_historico(pasta, meses):
     return registros
 
 
-def salvar_no_historico(p, itens_impressos, copias_envio, tipo, origem):
+def salvar_no_historico(p, itens_impressos, copias_envio, tipo, origem, erro=""):
     """Guarda o que saiu na impressora. Devolve uma mensagem se o Excel não pôde ser atualizado."""
     pasta = pasta_historico()
     os.makedirs(pasta, exist_ok=True)
@@ -347,7 +347,10 @@ def salvar_no_historico(p, itens_impressos, copias_envio, tipo, origem):
         "arquivo": p["arquivo"], "unidade": p["unidade"], "refeicao": p["refeicao"], "data": p["data"],
         "itens": [[n, setor_do_item(n, escolhas), previstos[n], impressos[n]] for n in nomes],
         "envio": dict(p["envio"]), "copias_envio": copias_envio,
+        "usuario": os.environ.get("USERNAME", ""), "computador": os.environ.get("COMPUTERNAME", ""),
     }
+    if erro:
+        registro["erro"] = erro
     with open(os.path.join(pasta, f"historico_{agora:%Y-%m}.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(registro, ensure_ascii=False) + "\n")
     return gerar_excel_mes(pasta, agora.strftime("%Y-%m"))
@@ -385,6 +388,25 @@ def alteracoes_a_mao(registro):
     return "; ".join(partes)
 
 
+def observacao_registro(r):
+    """Alterações à mão e, se a impressão falhou, o erro."""
+    partes = [f"ERRO: {r['erro']}"] if r.get("erro") else []
+    alteracoes = alteracoes_a_mao(r)
+    if alteracoes:
+        partes.append(alteracoes)
+    return " | ".join(partes)
+
+
+def meses_do_historico(pasta):
+    """Meses ("AAAA-MM") que têm registro na pasta, do mais novo para o mais antigo."""
+    try:
+        nomes = os.listdir(pasta)
+    except OSError:
+        return []
+    return sorted((n[len("historico_"):-len(".jsonl")] for n in nomes
+                   if re.fullmatch(r"historico_\d{4}-\d{2}\.jsonl", n)), reverse=True)
+
+
 def gerar_excel_mes(pasta, mes):
     """Refaz o 'Histórico AAAA-MM.xlsx' a partir do registro do mês. Devolve mensagem se não deu para salvar."""
     registros = [r for r in ler_historico(pasta, {mes}) if r["tipo"] != "teste"]
@@ -417,8 +439,8 @@ def gerar_excel_mes(pasta, mes):
     resumo.title = "Resumo do dia"
     cabecalho(resumo, ["Dia", "Hora", "Unidade", "Refeição", "Data do pedido", "Tipo", "Origem",
                        "Geral", "Dieta", "Copa", "Etiquetas", *[c.capitalize() for c in CAMPOS_ENVIO],
-                       "Alterado à mão", "Arquivo"],
-              [11, 7, 24, 11, 13, 12, 12, 7, 7, 7, 10, 7, 7, 7, 7, 7, 7, 40, 50])
+                       "Alterado à mão", "Arquivo", "Usuário", "Computador"],
+              [11, 7, 24, 11, 13, 12, 12, 7, 7, 7, 10, 7, 7, 7, 7, 7, 7, 40, 50, 14, 16])
     numeros = list(range(8, 18))   # colunas Geral .. Colher
     dia_atual, soma_dia = None, [0] * len(numeros)
 
@@ -440,7 +462,8 @@ def gerar_excel_mes(pasta, mes):
         valores = [conta["GERAL"], conta["DIETA"], conta["COPA"], sum(conta.values()),
                    *[envio(r, c) for c in CAMPOS_ENVIO]]
         resumo.append([dia, quando.strftime("%H:%M"), r["unidade"], r["refeicao"], r["data"], r["tipo"], r["origem"],
-                       *valores, alteracoes_a_mao(r), r["arquivo"]])
+                       *valores, observacao_registro(r), r["arquivo"],
+                       r.get("usuario", ""), r.get("computador", "")])
         if r["tipo"] in CONTAM_NO_TOTAL:
             soma_dia = [a + b for a, b in zip(soma_dia, valores)]
         else:
@@ -473,6 +496,8 @@ def gerar_excel_mes(pasta, mes):
         linha = por_unidade.setdefault(r["unidade"], Counter())
         if r["tipo"] == "reimpressão":
             linha["reimpressões"] += 1
+            continue
+        if r["tipo"] not in CONTAM_NO_TOTAL:   # erro de impressão: aparece no dia, mas não soma
             continue
         linha["pedidos" if r["tipo"] == "normal" else "correções"] += 1
         conta = setores(r)
@@ -902,6 +927,7 @@ class App:
     def botao_historico(self, topo):
         botao = ttk.Menubutton(topo, text="Histórico ▾")
         menu = tk.Menu(botao, tearoff=False, font=(FONTE_UI, 10))
+        menu.add_command(label="Ver histórico na tela", command=self.ver_historico)
         menu.add_command(label="Abrir Excel deste mês", command=self.abrir_excel_mes)
         menu.add_command(label="Abrir pasta do histórico", command=self.abrir_pasta_historico)
         menu.add_separator()
@@ -909,10 +935,118 @@ class App:
         botao["menu"] = menu
         botao.pack(side="right", padx=(0, 8))
 
-    def abrir_excel_mes(self):
-        pasta, mes = pasta_historico(), date.today().strftime("%Y-%m")
+    def ver_historico(self):
+        """Janela só de consulta: envios do mês, filtro por unidade e, ao clicar, os itens impressos."""
+        pasta = pasta_historico()
+        meses = meses_do_historico(pasta)
+        mes_atual = date.today().strftime("%Y-%m")
+        if mes_atual not in meses:
+            meses.insert(0, mes_atual)
+        janela = tk.Toplevel(self.janela)
+        janela.title("Histórico de impressões")
+        janela.configure(bg=COR_FUNDO)
+        janela.geometry(f"{min(1200, self.janela.winfo_screenwidth() - 60)}x"
+                        f"{min(820, self.janela.winfo_screenheight() - 80)}")
+        janela.transient(self.janela)
+        corpo = ttk.Frame(janela, padding=16)
+        corpo.pack(fill="both", expand=True)
+
+        filtros = ttk.Frame(corpo)
+        filtros.pack(fill="x")
+        ttk.Label(filtros, text="Mês", style="Apagado.TLabel").pack(side="left")
+        escolha_mes = ttk.Combobox(filtros, state="readonly", width=10, values=meses)
+        escolha_mes.set(mes_atual)
+        escolha_mes.pack(side="left", padx=(6, 18))
+        ttk.Label(filtros, text="Unidade", style="Apagado.TLabel").pack(side="left")
+        escolha_unidade = ttk.Combobox(filtros, state="readonly", width=26)
+        escolha_unidade.pack(side="left", padx=(6, 18))
+        ttk.Button(filtros, text="Abrir no Excel",
+                   command=lambda: self.abrir_excel_mes(escolha_mes.get())).pack(side="right")
+        resumo = ttk.Label(corpo, text="", style="Total.TLabel")
+        resumo.pack(anchor="w", pady=(12, 6))
+
+        envios = self.criar_tabela(corpo, (
+            ("dia", "Dia", 105, "center"), ("hora", "Hora", 70, "center"), ("unidade", "Unidade", 220, "w"),
+            ("refeicao", "Refeição", 110, "w"), ("data", "Data do pedido", 125, "center"),
+            ("tipo", "Tipo", 100, "w"), ("etiq", "Etiquetas", 80, "e"), ("envio", "Envio", 60, "e"),
+            ("usuario", "Usuário", 120, "w")), altura=9)
+        envios.master.pack(fill="both", expand=True)
+        envios.tag_configure("fora", foreground=COR_APAGADO)
+
+        ttk.Label(corpo, text="Itens deste envio", style="Secao.TLabel").pack(anchor="w", pady=(12, 0))
+        info = ttk.Label(corpo, text="Clique num envio para ver as etiquetas que saíram.", style="Apagado.TLabel",
+                         wraplength=min(1150, self.janela.winfo_screenwidth() - 120))
+        info.pack(anchor="w", pady=(2, 6))
+        itens = self.criar_tabela(corpo, (
+            ("item", "Item", 520, "w"), ("setor", "Setor", 80, "w"), ("pedido", "Pedido", 70, "e"),
+            ("impresso", "Impresso", 80, "e"), ("obs", "Observação", 160, "w")), altura=8)
+        itens.master.pack(fill="both", expand=True)
+        itens.tag_configure("alterado", foreground=COR_VERMELHO)
+        registros = []
+
+        def carregar_mes(*_):
+            registros[:] = ler_historico(pasta, {escolha_mes.get()})
+            unidades = sorted({r["unidade"] for r in registros})
+            escolha_unidade["values"] = ["Todas"] + unidades
+            if escolha_unidade.get() not in escolha_unidade["values"]:
+                escolha_unidade.set("Todas")
+            mostrar()
+
+        def mostrar(*_):
+            unidade = escolha_unidade.get()
+            envios.delete(*envios.get_children())
+            itens.delete(*itens.get_children())
+            info.config(text="Clique num envio para ver as etiquetas que saíram.")
+            n_envios, total = 0, 0
+            # mais recente primeiro; o índice no iid aponta para o registro
+            for i in range(len(registros) - 1, -1, -1):
+                r = registros[i]
+                if unidade not in ("Todas", r["unidade"]):
+                    continue
+                quando = datetime.fromisoformat(r["quando"])
+                etiquetas = sum(impresso for _n, _s, _p, impresso in r["itens"])
+                conta = r["tipo"] in CONTAM_NO_TOTAL
+                if conta:
+                    n_envios += 1
+                    total += etiquetas
+                envios.insert("", "end", iid=str(i), tags=() if conta else ("fora",), values=(
+                    quando.strftime("%d/%m/%Y"), quando.strftime("%H:%M"), r["unidade"], r["refeicao"], r["data"],
+                    r["tipo"], etiquetas, r["copias_envio"] or "", r.get("usuario", "")))
+            quem = "Todas as unidades" if unidade == "Todas" else unidade
+            resumo.config(text=f"{quem}: {n_envios} envio(s), {total} etiquetas no mês"
+                               "   (reimpressão, teste e erro aparecem em cinza e não somam)")
+
+        def detalhar(*_):
+            selecao = envios.selection()
+            if not selecao:
+                return
+            r = registros[int(selecao[0])]
+            itens.delete(*itens.get_children())
+            for n, (nome, setor, previsto, impresso) in enumerate(r["itens"]):
+                obs = "" if previsto == impresso else ("incluído à mão" if not previsto else
+                                                       "retirado à mão" if not impresso else "alterado à mão")
+                tags = ("alterado",) if obs else (("zebra",) if n % 2 else ())
+                itens.insert("", "end", values=(nome, setor.capitalize(), previsto, impresso, obs), tags=tags)
+            partes = [f"{r['unidade']} | {r['refeicao']} | {r['data']}",
+                      f"{sum(i[3] for i in r['itens'])} etiquetas"]
+            if r["copias_envio"]:
+                campos = ", ".join(f"{c.capitalize()} {r['envio'].get(c, '')}" for c in CAMPOS_ENVIO)
+                partes.append(f"envio ({r['copias_envio']}x): {campos}")
+            partes.append(f"impresso por {r.get('usuario') or '?'} em {r.get('computador') or '?'}")
+            if r.get("erro"):
+                partes.append(f"ERRO: {r['erro']}")
+            info.config(text="   |   ".join(partes))
+
+        escolha_mes.bind("<<ComboboxSelected>>", carregar_mes)
+        escolha_unidade.bind("<<ComboboxSelected>>", mostrar)
+        envios.bind("<<TreeviewSelect>>", detalhar)
+        janela.bind("<Escape>", lambda e: janela.destroy())
+        carregar_mes()
+
+    def abrir_excel_mes(self, mes=None):
+        pasta, mes = pasta_historico(), mes or date.today().strftime("%Y-%m")
         if not ler_historico(pasta, {mes}):
-            messagebox.showinfo("Histórico", f"Nenhuma impressão guardada neste mês ainda.\nPasta: {pasta}")
+            messagebox.showinfo("Histórico", f"Nenhuma impressão guardada em {mes}.\nPasta: {pasta}")
             return
         aviso = gerar_excel_mes(pasta, mes)
         caminho = os.path.join(pasta, f"Histórico {mes}.xlsx")
@@ -1325,6 +1459,7 @@ class App:
             try:
                 self.imprimir_pedido(p, self.logo)
             except Exception as erro:
+                self.guardar_historico(p, erro=str(erro))
                 messagebox.showerror("Erro", f"Falha ao imprimir {p['nome']}:\n{erro}")
                 break
             feitos.append(p)
@@ -1335,15 +1470,19 @@ class App:
             messagebox.showinfo("Pronto", f"{len(pedidos)} pedido(s) enviado(s) para a impressora.")
         return feitos
 
-    def guardar_historico(self, p):
-        """Anota no histórico o que acabou de sair. Modo teste não entra."""
-        if self.teste.get():
-            return None
+    def guardar_historico(self, p, erro=""):
+        """Anota no histórico o que foi para a impressora.
+        Teste e erro ficam marcados: aparecem na tela, mas não somam nem entram no Excel do mês."""
         itens, qtd_envio = self.contar(p)
-        tipo = "reimpressão" if p.get("vezes") else p.get("tipo", "normal")
-        p["vezes"] = p.get("vezes", 0) + 1
+        if erro:
+            tipo = "erro"
+        elif self.teste.get():
+            tipo = "teste"
+        else:
+            tipo = "reimpressão" if p.get("vezes") else p.get("tipo", "normal")
+            p["vezes"] = p.get("vezes", 0) + 1
         try:
-            return salvar_no_historico(p, itens, qtd_envio, tipo, self.nome_aba)
+            return salvar_no_historico(p, itens, qtd_envio, tipo, self.nome_aba, erro)
         except Exception as erro:
             return f"A impressão saiu, mas não consegui guardar no histórico:\n{erro}"
 

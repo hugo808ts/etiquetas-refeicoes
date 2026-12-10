@@ -16,11 +16,28 @@ Todo dia chegam pedidos de várias unidades, cada um com dezenas de marmitas (pa
 - **Etiqueta de envio.** Lê o quadro "Itens para envio" e monta uma etiqueta-resumo com salada, branda, fruta, doce, talher e colher.
 - **Prévia ao vivo.** Mostra a etiqueta exatamente como vai sair, e ela se atualiza enquanto você edita.
 - **Ordem de impressão.** Dá pra reordenar, adicionar, excluir ou mudar a quantidade dos itens, e salvar a ordem como padrão para os próximos pedidos.
+- **Histórico de impressões.** Cada envio para a impressora fica guardado: quando, quem, qual computador, o que o pedido pedia e o que foi impresso de fato. Dá pra consultar na tela ou abrir no Excel.
 - **Impressão direta.** Manda para a impressora térmica (Elgin L42 Pro, etiqueta 57,5 × 40 mm), com um trabalho de impressão por pedido e um modo teste que imprime 1 de cada.
 
 | Etiqueta de refeição | Etiqueta de envio |
 |---|---|
 | ![Etiqueta de refeição](docs/etiqueta_refeicao.png) | ![Etiqueta de envio](docs/etiqueta_envio.png) |
+
+## Histórico
+
+Serve de prova quando alguém pergunta "o que saiu na etiqueta?". A cada impressão o app grava um registro em `C:\Pedidos\Histórico` (a pasta pode ser trocada no menu Histórico):
+
+- um arquivo por mês (`historico_AAAA-MM.jsonl`); os meses anteriores ficam guardados;
+- data e hora, usuário do Windows, computador, arquivo de origem, unidade, refeição e data do pedido;
+- cada item com a quantidade **pedida** e a **impressa**, marcando o que foi alterado, incluído ou retirado à mão;
+- etiqueta de envio e cópias;
+- tipo do envio: normal, correção, reimpressão, teste ou erro (com a mensagem). Só normal e correção somam nos totais.
+
+No menu **Histórico ▾ → Ver histórico na tela** dá pra escolher o mês e a unidade, ver o total de etiquetas e clicar num envio para ver os itens impressos. O mesmo conteúdo sai num `Histórico AAAA-MM.xlsx` com Resumo do dia, Detalhe e Resumo do mês.
+
+![Histórico na tela](docs/historico.png)
+
+O registro mostra o que foi **enviado** para a impressora. Se a etiqueta enroscar na impressora, isso não aparece.
 
 ## Regras de negócio
 
@@ -72,7 +89,7 @@ pip install pyinstaller
 python -m PyInstaller --noconfirm Etiquetas.spec
 ```
 
-O executável fica em `dist/Etiquetas.exe`.
+O programa fica na pasta `dist/Etiquetas/`. Para levar para outro computador, copie a pasta inteira (o `Etiquetas.exe` precisa da pasta `_internal` ao lado).
 
 ### Configuração
 
